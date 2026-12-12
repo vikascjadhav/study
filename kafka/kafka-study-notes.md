@@ -4,17 +4,15 @@
 
 ```mermaid
 flowchart LR
-  P[Producer] -->|key → partition| T
-  subgraph Kafka cluster
-    T[Topic: orders]
-    T --> P0[Partition 0\n0 → 1 → 2]
-    T --> P1[Partition 1\n0 → 1 → 2]
-    P0 -. replicated .-> B2[Broker 2]
-    P0 -. replicated .-> B3[Broker 3]
-  end
-  P0 --> C1[Consumer A\nGroup: billing]
-  P1 --> C2[Consumer B\nGroup: billing]
-  T --> C3[Consumer C\nGroup: analytics]
+  Producer --> Topic[Topic orders]
+  Topic --> P0[Partition 0]
+  Topic --> P1[Partition 1]
+  P0 --> Billing[Billing group]
+  P1 --> Billing
+  P0 --> Analytics[Analytics group]
+  P1 --> Analytics
+  P0 -. replica .-> Broker2[Broker 2]
+  P0 -. replica .-> Broker3[Broker 3]
 ```
 
 ## Core model
@@ -35,22 +33,13 @@ flowchart LR
 ## Partitions, groups, and offsets
 
 ```mermaid
-flowchart TB
-  subgraph TOPIC[Topic: payments — 3 partitions]
-    A[P0: 0 1 2 3 4]
-    B[P1: 0 1 2 3 4]
-    C[P2: 0 1 2 3 4]
-  end
-  subgraph G1[Group: fraud]
-    F1[consumer-1\nP0, P1]
-    F2[consumer-2\nP2]
-  end
-  subgraph G2[Group: warehouse]
-    W1[consumer-1\nP0, P1, P2]
-  end
-  A --> F1 & W1
-  B --> F1 & W1
-  C --> F2 & W1
+flowchart LR
+  P0[Payment partition 0] --> Fraud1[Fraud consumer 1]
+  P1[Payment partition 1] --> Fraud1
+  P2[Payment partition 2] --> Fraud2[Fraud consumer 2]
+  P0 --> Warehouse[Warehouse consumer]
+  P1 --> Warehouse
+  P2 --> Warehouse
 ```
 
 - Consumers with the same `group.id` share partitions. One group member reads each partition.
@@ -64,12 +53,12 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  PR[Producer] -->|acks=all| L[Leader replica\nBroker 1]
-  L --> F1[Follower / ISR\nBroker 2]
-  L --> F2[Follower / ISR\nBroker 3]
-  F1 --> L
-  F2 --> L
-  L -->|ack after durability rule| PR
+  Producer --> Leader[Leader on broker 1]
+  Leader --> Follower2[Follower on broker 2]
+  Leader --> Follower3[Follower on broker 3]
+  Follower2 --> Leader
+  Follower3 --> Leader
+  Leader --> Ack[Producer acknowledgement]
 ```
 
 - Each partition has one leader, which serves client reads and writes, and zero or more followers.
@@ -95,19 +84,13 @@ Exactly-once has a boundary. Writing to an external database or API needs that s
 **They are not reassigned continuously.** A consumer can hold several partitions for as long as its group membership and subscription remain stable. Kafka rebalances when a member joins, leaves, or fails; a subscription changes; or a subscribed topic gains/loses partitions. With `subscribe(...)`, Kafka manages this automatically. With manual `assign(...)`, there is no group coordination or automatic failover reassignment. [Consumer API](https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html)
 
 ```mermaid
-sequenceDiagram
-  participant C1 as consumer-1
-  participant C2 as consumer-2
-  participant G as group coordinator
-  Note over C1,C2: 4 partitions: C1 owns P0,P1; C2 owns P2,P3
-  participant C3 as consumer-3
-  C3->>G: join group
-  G->>C1: revoke partitions that move
-  G->>C2: revoke partitions that move
-  G->>C1: assign P0,P1
-  G->>C2: assign P2
-  G->>C3: assign P3
-  Note over C1,C3: Each partition has one owner in this group
+flowchart LR
+  Before[Before: consumer 1 has P0 and P1; consumer 2 has P2 and P3]
+  Join[consumer 3 joins the group]
+  Revoke[Current owners release moved partitions]
+  Assign[Coordinator assigns partitions again]
+  After[After: consumer 1 has P0 and P1; consumer 2 has P2; consumer 3 has P3]
+  Before --> Join --> Revoke --> Assign --> After
 ```
 
 - During reassignment, finish or safely abandon in-flight work, commit the appropriate offset, then release revoked partitions. A crash between processing and offset commit can replay records.
@@ -132,17 +115,12 @@ Kafka stores each partition as an ordered log on disk, split into segment files.
 
 ```mermaid
 flowchart LR
-  R[Producer batch] --> L[Partition leader]
-  subgraph D[Broker disk: topic-0]
-    S1[000...000.log\nolder segment]
-    I1[.index / .timeindex]
-    S2[000...500.log\nactive segment]
-    I2[.index / .timeindex]
-  end
-  L --> S2
-  C[Consumer fetch at offset 512] --> I2 --> S2
-  S1 --- I1
-  S2 --- I2
+  ProducerBatch[Producer batch] --> Leader[Partition leader]
+  Leader --> ActiveLog[Active log segment]
+  OldLog[Older log segment] --> OldIndex[Index files]
+  ActiveLog --> ActiveIndex[Index files]
+  ConsumerFetch[Consumer fetch at offset 512] --> ActiveIndex
+  ActiveIndex --> ActiveLog
 ```
 
 - Records are appended sequentially. Sequential disk I/O and a stable binary record format avoid expensive per-message rewriting.
@@ -169,13 +147,13 @@ Compaction is for state-like topics, such as `customer-profile` or `account-bala
 
 ```mermaid
 flowchart LR
-  subgraph Before[Before compaction]
-    A1[0: A=old] --> B1[1: B=blue] --> A2[2: A=new] --> C1[3: C=gold]
-  end
-  subgraph After[After compaction]
-    B2[1: B=blue] --> A3[2: A=new] --> C2[3: C=gold]
-  end
-  Before --> After
+  OldA[Before: offset 0, A old] --> OldB[Before: offset 1, B blue]
+  OldB --> NewA[Before: offset 2, A new]
+  NewA --> OldC[Before: offset 3, C gold]
+  OldC --> Compact[Compaction]
+  Compact --> B[After: offset 1, B blue]
+  B --> A[After: offset 2, A new]
+  A --> C[After: offset 3, C gold]
 ```
 
 - A background log cleaner rewrites eligible old segments and removes records superseded by a later record with the same key. It does not block reads.
