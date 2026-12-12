@@ -88,6 +88,101 @@ flowchart LR
 
 Exactly-once has a boundary. Writing to an external database or API needs that system's transaction, idempotency key, or deduplication support.
 
+## Runtime behavior and internals
+
+### When do partitions move between consumers?
+
+**They are not reassigned continuously.** A consumer can hold several partitions for as long as its group membership and subscription remain stable. Kafka rebalances when a member joins, leaves, or fails; a subscription changes; or a subscribed topic gains/loses partitions. With `subscribe(...)`, Kafka manages this automatically. With manual `assign(...)`, there is no group coordination or automatic failover reassignment. [Consumer API](https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html)
+
+```mermaid
+sequenceDiagram
+  participant C1 as consumer-1
+  participant C2 as consumer-2
+  participant G as group coordinator
+  Note over C1,C2: 4 partitions: C1 owns P0,P1; C2 owns P2,P3
+  participant C3 as consumer-3
+  C3->>G: join group
+  G->>C1: revoke partitions that move
+  G->>C2: revoke partitions that move
+  G->>C1: assign P0,P1
+  G->>C2: assign P2
+  G->>C3: assign P3
+  Note over C1,C3: Each partition has one owner in this group
+```
+
+- During reassignment, finish or safely abandon in-flight work, commit the appropriate offset, then release revoked partitions. A crash between processing and offset commit can replay records.
+- Cooperative/incremental rebalancing moves only partitions that need to move; Kafka 4's newer consumer protocol is designed to avoid the old global synchronization barrier. [Kafka 4 consumer rebalance protocol](https://kafka.apache.org/44/operations/consumer-rebalance-protocol/)
+- **Do not confuse this with broker replica reassignment.** Consumer rebalancing moves *who processes a partition*. Replica reassignment moves *where a partition is stored*.
+
+### Producer acknowledgement vs. consumer delivery semantics
+
+| Question | Producer `acks` | Consumer delivery semantics |
+|---|---|---|
+| What does it answer? | "When may the producer treat this write as accepted?" | "How often can my application process a record after failures?" |
+| Main controls | `acks`, replication, ISR, `min.insync.replicas` | Offset-commit timing, retries, idempotent side effects, transactions |
+| `acks=0` | Producer does not wait for a broker response | Says nothing about consumer duplicates or loss |
+| `acks=1` | Leader acknowledged the write | Still separate from consumer processing semantics |
+| `acks=all` | All in-sync replicas acknowledged; use with `min.insync.replicas` | Still does not make an external database/API side effect exactly once |
+
+`acks=all` strengthens **write durability**. At-least-once, at-most-once, and exactly-once describe **processing behavior across failures**. A durable record can still be processed twice if the consumer succeeds, then crashes before committing its offset.
+
+### How Kafka stores a partition
+
+Kafka stores each partition as an ordered log on disk, split into segment files. New records append to the active segment; old segments are retained, deleted by policy, or compacted. Offset and time indexes let Kafka find the relevant file position without scanning from the start.
+
+```mermaid
+flowchart LR
+  R[Producer batch] --> L[Partition leader]
+  subgraph D[Broker disk: topic-0]
+    S1[000...000.log\nolder segment]
+    I1[.index / .timeindex]
+    S2[000...500.log\nactive segment]
+    I2[.index / .timeindex]
+  end
+  L --> S2
+  C[Consumer fetch at offset 512] --> I2 --> S2
+  S1 --- I1
+  S2 --- I2
+```
+
+- Records are appended sequentially. Sequential disk I/O and a stable binary record format avoid expensive per-message rewriting.
+- The operating system's **page cache** keeps hot log data in memory. Consumers that are near the log end often read from cache instead of disk.
+- Kafka can use `sendfile` on eligible plaintext reads: the kernel transfers cached file data to the network socket without copying it through Kafka's user-space buffers. TLS prevents this particular `sendfile` path.
+- **Memory-mapped files are not the whole story.** Kafka memory-maps its offset/index files for fast lookup; the high-volume log data benefits mainly from sequential I/O and the OS page cache.
+
+### Why Kafka can be fast
+
+| Mechanism | What it reduces | Important limit |
+|---|---|---|
+| Append-only partition logs | Random writes and in-place updates | Great throughput, not arbitrary record mutation |
+| Producer batching and compression | Requests, syscalls, bytes on the wire | Larger batches can add `linger.ms` latency |
+| Shared record format and zero-copy reads | User-space copies and serialization work | `sendfile` does not apply to TLS reads |
+| Page cache | Disk reads for hot data | Cold reads still need storage I/O |
+| Partitions across brokers | Single-node and single-consumer bottlenecks | Ordering stays per partition |
+| Direct producer-to-leader routing | Extra routing hops | Metadata must stay current |
+
+The useful summary is **batched sequential I/O plus partition-level parallelism**. Replication, strong acknowledgements, compression, and remote consumers can trade some latency or CPU for durability, bandwidth savings, or availability. [Kafka design: performance](https://kafka.apache.org/44/design/design/)
+
+### Log compaction: retain the latest value per key
+
+Compaction is for state-like topics, such as `customer-profile` or `account-balance`. Kafka keeps at least the latest record for each key in a partition, while preserving order and offsets. It does not turn the topic into a mutable database row store.
+
+```mermaid
+flowchart LR
+  subgraph Before[Before compaction]
+    A1[0: A=old] --> B1[1: B=blue] --> A2[2: A=new] --> C1[3: C=gold]
+  end
+  subgraph After[After compaction]
+    B2[1: B=blue] --> A3[2: A=new] --> C2[3: C=gold]
+  end
+  Before --> After
+```
+
+- A background log cleaner rewrites eligible old segments and removes records superseded by a later record with the same key. It does not block reads.
+- A tombstone (`key`, `null` value) represents deletion. It remains long enough for consumers to see it, then may be removed after `delete.retention.ms`.
+- Offsets never change, so a compacted log can have gaps. A consumer reading from the beginning still sees the final retained value for each key, provided it handles tombstones and retention correctly.
+- Set `cleanup.policy=compact` for compaction; `compact,delete` combines compaction with time/size-based deletion. [Kafka design: log compaction](https://kafka.apache.org/44/design/design/)
+
 ## Kafka and a traditional message queue
 
 | Dimension | Kafka | Traditional message queue (e.g. task queue) |
